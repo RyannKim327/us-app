@@ -10,18 +10,30 @@
 
 The core twist: instead of a flat chat stream, every message can become the root of a sub-conversation. This encourages deeper, organized discussions without losing the casual feel of a chat app.
 
+This project was originally prototyped with Express.js and Node.js. The rewrite targets **Go** using the **Constellation** web framework.
+
 ---
 
 ## 2. Tech Stack
 
-| Layer | Technology |
-|-------|------------|
-| Frontend | Vue.js 3 (Composition API recommended) |
-| Backend | Express.js (Node.js) |
-| Real-time | Socket.io (WebSockets) |
-| Database | MongoDB (Mongoose) or PostgreSQL (Sequelize/Prisma) — decision needed |
-| Auth | JWT (JSON Web Tokens) + bcrypt |
-| Styling | Tailwind CSS or SCSS — decision needed |
+| Layer        | Technology                                                            |
+|--------------|-----------------------------------------------------------------------|
+| Language     | Go 1.27+                                                              |
+| Web framework| Constellation (`github.com/RyannKim327/constellation` v1.2.1)         |
+| Rendering    | Server-rendered HTML via `constellation/elements` helpers             |
+| HTTP         | Go standard library (`net/http`), wrapped by Constellation            |
+| Styling      | Tailwind CSS v4 browser build + `static/styles.css` (`@theme`)        |
+| Persistence  | Not decided yet — standard library `database/sql`, a Go DB driver, or JSON files |
+| Auth         | Not built in — implement with `net/http` + cookies/JWT (stdlib or a Go library) |
+| Real-time    | Not built in — use `net/http` WebSockets or server-sent events         |
+
+### Constellation facts to rely on
+
+- Endpoints are declared with `constellation.Endpoint` and registered via `constellation.AddEndpoint` before `constellation.StartServer`.
+- Two handler styles exist: `HandlerSetup.Web` (`func(*Request) string`) returns an HTML body; `HandlerSetup.Api` (`func(*Request, Response)`) writes the response itself. If both are set, `Api` wins.
+- The framework wraps `Web` output in a full HTML page (title, meta, CSS, favicon, `<main>`), so handlers should return **body content only**, not full documents.
+- There is **no** built-in auth, CORS, sessions, database, or WebSocket support. Use the standard library inside handlers. Permission labels (`Unauthenticated`, `Authenticated`, `Authorized`) are checked by `middleware`, which returns `403` by default.
+- Routes are registered as exact `METHOD path` patterns and support stdlib wildcards (`/messages/{id}`, read with `r.PathValue("id")`).
 
 ---
 
@@ -47,7 +59,7 @@ The core twist: instead of a flat chat stream, every message can become the root
 
 ### MVP Features
 
-- [ ] User authentication (register, login, logout, JWT)
+- [ ] User authentication (register, login, logout, session/JWT)
 - [ ] Create and join channels (public)
 - [ ] Send text messages in real-time
 - [ ] Reply to a specific message (create a thread)
@@ -72,20 +84,161 @@ The core twist: instead of a flat chat stream, every message can become the root
 
 ---
 
-## 5. Data Models
+## 5. Project Structure
+
+```text
+us-app/
+├── main.go                  # embed static/, register endpoints, StartServer
+├── go.mod                   # module us-app
+├── go.sum
+├── static/
+│   └── styles.css           # embedded stylesheet (Tailwind + @theme tokens)
+└── src/
+    ├── components/          # reusable server-side UI components (package src_components)
+    │   └── header.go
+    └── web/                 # page endpoints (package src_web)
+        └── index.go
+```
+
+Conventions observed in the repo:
+
+- `main.go` owns `//go:embed all:static`, reads `static/styles.css`, calls `constellation.AddEndpoint(...)`, then `constellation.StartServer(css, logo)`.
+- Page endpoints live in `src/web` (import alias `src_web`), each exporting a `constellation.Endpoint`.
+- Reusable markup lives in `src/components` (import alias `src_components`) as functions returning element strings.
+- Components return body markup built from `constellation/elements`; they never return full HTML documents.
+
+---
+
+## 6. Framework Usage
+
+### Endpoint
+
+```go
+var Index = constellation.Endpoint{
+    Path:       "/",
+    Method:     constellation.GET,
+    Permission: constellation.Unauthenticated,
+    Title:      "us-app",
+    Handler: constellation.HandlerSetup{
+        Web: func(r *constellation.Request) string {
+            return elements.Main(constellation.WebComponent{
+                Children: []any{
+                    src_components.Header(),
+                },
+            })
+        },
+    },
+}
+```
+
+### Components and elements
+
+`elements` provides one helper per HTML tag (`Div`, `Header`, `Main`, `Nav`, `Section`, `Span`, `P`, `A`, `Form`, `Input`, `Button`, `Ul`, `Li`, `Table`, ...). Each takes a `WebComponent`:
+
+```go
+elements.Div(constellation.WebComponent{
+    Class:      "mx-auto max-w-[1120px] p-8",
+    Attributes: map[string]string{"id": "feed"},
+    Children:   []any{elements.Span(constellation.WebComponent{Text: "Hello"})},
+    Text:       "optional text content",
+})
+```
+
+- `Text` and attribute values are HTML-escaped.
+- Strings placed directly in `Children` are treated as **raw HTML** — never put untrusted input there.
+- Void tags (`img`, `input`, `br`, ...) render without closing tags; attributes are sorted for stable output.
+
+### API endpoints
+
+Use `HandlerSetup.Api` for JSON, and write headers/status yourself:
+
+```go
+Handler: constellation.HandlerSetup{
+    Api: func(r *constellation.Request, w constellation.Response) {
+        w.Header().Set("Content-Type", "application/json")
+        middleware.SendApi(w, map[string]any{"ok": true})
+    },
+},
+```
+
+Read query/form values via `r.URL.Query()`, `r.ParseForm()`/`r.FormValue`, JSON via `json.NewDecoder(r.Body)`, and path wildcards via `r.PathValue("id")`.
+
+### Styling
+
+- `static/styles.css` is embedded and injected into every page inside a `text/tailwindcss` style block.
+- Use `WebComponent.Class` for Tailwind utilities; edit `static/styles.css` (`@theme` tokens, shared classes) for global styles.
+- The browser Tailwind build is development-oriented; compile CSS for production.
+
+### Errors, metadata, favicon
+
+- `constellation.SetErrorPages(constellation.ErrorPages{NotFound: ..., Forbidden: ...})` with handlers from `constellation/status` for custom 404/403 pages.
+- `Endpoint.Meta` adds per-page `<meta>` tags using `middleware.Metadata`.
+- `StartServer(css, logo)` takes the raw SVG favicon bytes as its second argument (pass `nil` for none).
+
+---
+
+## 7. Routes (planned)
+
+Base path: `/api/v1`. Register each as a Constellation endpoint (method + path), typically with `HandlerSetup.Api`.
+
+### Auth (`/api/v1/auth`)
+
+| Method | Endpoint              | Description                     |
+|--------|-----------------------|---------------------------------|
+| POST   | `/auth/register`      | Register a new user             |
+| POST   | `/auth/login`         | Login and start a session       |
+| POST   | `/auth/logout`        | Logout and clear the session    |
+| GET    | `/auth/me`            | Get current user profile        |
+
+### Channels (`/api/v1/channels`)
+
+| Method | Endpoint                   | Description                  |
+|--------|----------------------------|------------------------------|
+| GET    | `/channels`                | List all public channels     |
+| POST   | `/channels`                | Create a new channel         |
+| GET    | `/channels/{id}`           | Get channel details          |
+| POST   | `/channels/{id}/join`      | Join a channel               |
+| POST   | `/channels/{id}/leave`     | Leave a channel              |
+
+### Messages (`/api/v1/messages`)
+
+| Method | Endpoint                   | Description                          |
+|--------|----------------------------|--------------------------------------|
+| GET    | `/messages?channelId=`     | Get root messages for a channel      |
+| POST   | `/messages`                | Send a new message                   |
+| GET    | `/messages/{id}/replies`   | Get replies to a message (thread)    |
+| POST   | `/messages/{id}/reply`     | Reply to a specific message          |
+| PATCH  | `/messages/{id}`           | Edit a message                       |
+| DELETE | `/messages/{id}`           | Delete a message                     |
+
+### Users (`/api/v1/users`)
+
+| Method | Endpoint                   | Description                   |
+|--------|----------------------------|-------------------------------|
+| GET    | `/users/{id}`              | Get public user profile       |
+| PATCH  | `/users/{id}`              | Update profile (avatar, etc.) |
+| GET    | `/users/search?q=`         | Search users                  |
+
+> These are planning targets, not yet implemented. Keep web page routes and `/api/v1` API routes in separate modules/packages as the app grows.
+
+---
+
+## 8. Data Models
+
+Storage is undecided, so models are described logically. Map them to Go structs once a persistence layer is chosen.
 
 ### User
 
 ```json
 {
-  "_id": "ObjectId",
+  "id": "string",
   "username": "string (unique)",
   "email": "string (unique)",
-  "password": "string (hashed)",
+  "passwordHash": "string",
   "avatar": "string (URL)",
   "status": "online | away | offline",
-  "createdAt": "Date",
-  "updatedAt": "Date"
+  "createdAt": "timestamp",
+  "updatedAt": "timestamp"
 }
 ```
 
@@ -93,14 +246,14 @@ The core twist: instead of a flat chat stream, every message can become the root
 
 ```json
 {
-  "_id": "ObjectId",
+  "id": "string",
   "name": "string (unique, slugified)",
   "description": "string",
   "isPrivate": "boolean",
-  "members": ["ObjectId (User)"],
-  "createdBy": "ObjectId (User)",
-  "createdAt": "Date",
-  "updatedAt": "Date"
+  "members": ["string (User id)"],
+  "createdBy": "string (User id)",
+  "createdAt": "timestamp",
+  "updatedAt": "timestamp"
 }
 ```
 
@@ -108,14 +261,14 @@ The core twist: instead of a flat chat stream, every message can become the root
 
 ```json
 {
-  "_id": "ObjectId",
-  "channel": "ObjectId (Channel)",
-  "sender": "ObjectId (User)",
+  "id": "string",
+  "channel": "string (Channel id)",
+  "sender": "string (User id)",
   "content": "string",
-  "parentMessage": "ObjectId (Message) | null",
+  "parentMessage": "string (Message id) | null",
   "replyCount": "number (default: 0)",
-  "editedAt": "Date | null",
-  "createdAt": "Date"
+  "editedAt": "timestamp | null",
+  "createdAt": "timestamp"
 }
 ```
 
@@ -123,189 +276,94 @@ The core twist: instead of a flat chat stream, every message can become the root
 
 ---
 
-## 6. API Structure (Express.js)
+## 9. Rendering & UI Approach
 
-Base path: `/api/v1`
-
-### Auth Routes (`/auth`)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/auth/register` | Register a new user |
-| POST | `/auth/login` | Login and receive JWT |
-| POST | `/auth/logout` | Logout (client clears token) |
-| GET | `/auth/me` | Get current user profile |
-
-### Channel Routes (`/channels`)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/channels` | List all public channels |
-| POST | `/channels` | Create a new channel |
-| GET | `/channels/:id` | Get channel details |
-| POST | `/channels/:id/join` | Join a channel |
-| POST | `/channels/:id/leave` | Leave a channel |
-
-### Message Routes (`/messages`)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/messages?channelId=` | Get root messages for a channel |
-| POST | `/messages` | Send a new message |
-| GET | `/messages/:id/replies` | Get replies to a message (thread) |
-| POST | `/messages/:id/reply` | Reply to a specific message |
-| PATCH | `/messages/:id` | Edit a message |
-| DELETE | `/messages/:id` | Delete a message |
-
-### User Routes (`/users`)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/users/:id` | Get public user profile |
-| PATCH | `/users/:id` | Update profile (avatar, etc.) |
-| GET | `/users/search?q=` | Search users |
+- The frontend is **server-rendered Go** — there is no Vue SPA in this rewrite.
+- Page endpoints (`src/web`) compose reusable components (`src/components`), which build markup with `constellation/elements`.
+- Return body fragments only; Constellation supplies `<html>`, `<head>`, `<main>`, CSS, and favicon.
+- For interactivity/real-time, use `fetch`/WebSocket scripts loaded in page markup, or progressive-enhancement forms that post to API endpoints. Keep heavy client state out unless a concrete need appears.
+- Suggested component split as the app grows: `ChatMessage`, `ChatThread`, `ChannelList`, `ChannelItem`, `UserAvatar`, `ReplyIndicator`, `ThreadPanel` (each a Go function returning element strings).
 
 ---
 
-## 7. Socket.io Events
+## 10. Development Guidelines
 
-### Client to Server
+### Code style
 
-| Event | Payload | Description |
-|-------|---------|-------------|
-| `join_channel` | `{ channelId }` | Subscribe to a channel room |
-| `leave_channel` | `{ channelId }` | Unsubscribe from a channel room |
-| `send_message` | `{ channelId, content, parentMessageId? }` | Send a message or reply |
-| `typing_start` | `{ channelId }` | User started typing |
-| `typing_stop` | `{ channelId }` | User stopped typing |
+- Follow standard Go conventions: `gofmt`, `go vet ./...`, `go build ./...`.
+- Keep packages small: `src/web` for endpoints, `src/components` for UI, add packages (e.g. `src/models`, `src/store`, `src/auth`) only when a real need arises.
+- Do not add comments unless they clarify non-obvious behavior.
+- Prefer `elements` helpers over hand-written HTML strings.
 
-### Server to Client
+### Development loop
 
-| Event | Payload | Description |
-|-------|---------|-------------|
-| `message_received` | `Message` | New message in subscribed channel |
-| `thread_reply` | `Message` | New reply to a message |
-| `user_typing` | `{ channelId, username }` | Someone is typing |
-| `user_online` | `{ userId }` | User came online |
-| `user_offline` | `{ userId }` | User went offline |
-
----
-
-## 8. Frontend Structure (Vue.js)
-
-### Recommended Directory Structure
-
-```
-src/
-├── assets/              # Images, fonts, global styles
-├── components/          # Reusable components
-│   ├── ChatMessage.vue
-│   ├── ChatThread.vue
-│   ├── ChannelList.vue
-│   ├── ChannelItem.vue
-│   ├── UserAvatar.vue
-│   ├── ReplyIndicator.vue
-│   └── ThreadPanel.vue
-├── views/               # Page-level views
-│   ├── LoginView.vue
-│   ├── RegisterView.vue
-│   ├── ChannelView.vue
-│   ├── ThreadView.vue
-│   └── ProfileView.vue
-├── composables/         # Vue composables
-│   ├── useSocket.js
-│   ├── useAuth.js
-│   └── useChannels.js
-├── stores/              # Pinia stores
-│   ├── authStore.js
-│   ├── channelStore.js
-│   └── messageStore.js
-├── router/              # Vue Router
-│   └── index.js
-├── services/            # API calls
-│   ├── api.js           # Axios instance
-│   ├── authService.js
-│   ├── channelService.js
-│   └── messageService.js
-└── App.vue
+```bash
+go run .
+# or, with hot reload (install once):
+go install github.com/RyannKim327/constellation/cmd/constellation@latest
+constellation dev
 ```
 
-### Key UI Components
+Set `PORT` to change the port (default `8000`). Checks before finishing a task:
 
-1. **ChannelView**: Main layout with channel list sidebar and message feed.
-2. **ChatMessage**: Individual message bubble with reply button, avatar, timestamp, and reply count.
-3. **ThreadPanel**: Slide-out or inline panel that opens when a message's thread is viewed.
-4. **ReplyIndicator**: Small UI element showing that the current draft is a reply to a specific message.
-
----
-
-## 9. Development Guidelines
-
-### Code Style
-
-- Use **Vue 3 Composition API** with `<script setup>` syntax.
-- Use **async/await** for all asynchronous operations.
-- Follow RESTful conventions for API design.
-- Use consistent naming: camelCase for variables/functions, PascalCase for components.
-
-### State Management
-
-- Use **Pinia** for global state (auth, channels, messages).
-- Keep socket event listeners inside composables or stores to centralize logic.
+```bash
+gofmt -l .
+go vet ./...
+go build ./...
+```
 
 ### Security
 
-- Hash passwords with bcrypt before storing.
-- Validate all inputs on both client and server.
-- Protect routes with JWT middleware.
-- Use CORS appropriately for development vs production.
-- Sanitize message content to prevent XSS.
+- Hash passwords before storing; never log or commit secrets.
+- Validate inputs on the server; escape any untrusted value that reaches `Text`, `Attributes`, metadata, or raw `Children`.
+- Protect routes using Constellation permissions plus your own session/JWT middleware helpers.
+- Set CORS/headers explicitly in handlers or wrapping `http.Handler`s; the framework does not add CORS.
 
-### Real-time Considerations
+### Real-time considerations
 
-- Reconnect socket on disconnect.
-- Optimistically update UI on message send, roll back on error.
-- Debounce typing indicators (e.g., 300ms).
-
----
-
-## 10. Database Decisions to Make
-
-| Decision | Options | Recommendation |
-|----------|---------|----------------|
-| Database | MongoDB vs PostgreSQL | MongoDB if nested/threaded data is highly dynamic; PostgreSQL if strong relational integrity is preferred |
-| ORM/ODM | Mongoose vs Prisma | Mongoose for MongoDB; Prisma for PostgreSQL |
+- WebSockets/SSE must be built on `net/http` (or a Go library) and wired alongside Constellation; there is no Socket.io equivalent built in.
+- Reconnect on disconnect; optimistically render sent messages and reconcile with the server.
+- Debounce typing indicators (e.g. 300ms).
+- Keep root messages and thread replies clearly separated in both data and UI.
 
 ---
 
-## 11. Environment Variables
+## 11. Open Decisions
+
+| Decision       | Options                                                                 |
+|----------------|-------------------------------------------------------------------------|
+| Persistence    | JSON files (current prototype style), SQLite, PostgreSQL, MongoDB       |
+| Data access    | `database/sql` + driver, an ORM, or hand-rolled repositories            |
+| Auth transport | HTTP-only session cookies vs JWT bearer tokens                          |
+| Real-time      | WebSockets vs server-sent events vs polling                             |
+| Deployment     | Single Go binary with embedded static assets (supported by `embed.FS`)  |
+
+---
+
+## 12. Environment Variables
 
 ```env
 # Server
-PORT=5000
-MONGO_URI=your_mongodb_uri
-JWT_SECRET=your_jwt_secret
-CLIENT_URL=http://localhost:5173
-
-# Client
-VITE_API_BASE_URL=http://localhost:5000/api/v1
-VITE_SOCKET_URL=http://localhost:5000
+PORT=8000
 ```
+
+Add database/auth secrets here as they are introduced (e.g. `DATABASE_URL`, `JWT_SECRET`, `SESSION_KEY`). Never commit real secrets.
 
 ---
 
-## 12. AI Assistant Instructions
+## 13. AI Assistant Instructions
 
 When working on **us-app**:
 
 1. Always respect the messenger + forum hybrid concept. Every feature should reinforce threaded, conversational discussion.
-2. Prefer real-time updates via Socket.io over polling where possible.
-3. Keep the UI lightweight and chat-like; avoid heavy forum paradigms like pagination-heavy UIs unless requested.
-4. Maintain clear separation between root messages (channel feed) and thread replies.
-5. When suggesting data models, always include `parentMessage` for thread support.
-6. Use the tech stack specified: Vue.js + Express.js + Socket.io.
+2. Build with **Go + Constellation**: declare `constellation.Endpoint`s, use `elements` helpers, and return body fragments from web handlers.
+3. Do not reintroduce Express, Vue, Socket.io, Mongoose, Pinia, or other stack items from the old prototype unless the user explicitly asks.
+4. Prefer server-rendered pages; add client-side scripts only where real-time or rich interaction requires them.
+5. Keep clear separation between root messages (channel feed) and thread replies, and always support `parentMessage`.
+6. Persistence, auth, and real-time are **not** provided by the framework — use the standard library or ask before adding dependencies.
+7. Run `gofmt`, `go vet ./...`, and `go build ./...` after changes.
 
 ---
 
-*Document version: 1.0*
-*Last updated: 2026-10-04*
+*Document version: 2.0*
+*Last updated: 2026-12-02*
